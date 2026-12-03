@@ -191,6 +191,7 @@
 </template>
   
 <script>
+  import { restoreDeviceActionInput } from '@/services/automation-form.js';
   import { getAlarmRules } from '@/api/modules/alarm';
   import CustomSelect from '@/components/custom-select.vue';
   import { deviceMetricsMenu,
@@ -516,6 +517,7 @@
               };
             });
             instructItem.showSubSelect = true;
+            if (updateOptions) Object.assign(instructItem, restoreDeviceActionInput(instructItem, res.data));
             if (updateOptions && instructItem.action_param_type) {
               this.actionParamTypeChange(actionGroupIndex, instructIndex, instructItem.action_param_type, updateOptions);
             }

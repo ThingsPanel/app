@@ -75,71 +75,158 @@ export function normaliseActionKind(raw) {
             return null;
     }
 }
-/**
- * 从旧 action_value 里取出「真正要写下去的那个值」。
- *
- * 旧结构把值和标识符一起编码进了 JSON：遥测/属性是 `{"humidity":2}`，命令是
- * `{"method":"...","params":{...}}`，而 `c_` 开头的那几种直接就是裸值。新引擎
- * 的 `value` 只放值本身，标识符单独一个字段，所以这里要把它们拆开。
- */
+/** Device writes carry a JSON field map; command owners receive the method separately. */
 export function legacyActionValue(action) {
-    const raw = action.action_value;
-    if (raw === null || raw === undefined || raw === '')
-        return '';
-    const rawText = String(raw);
+    const raw = action.action_value ?? '';
     let parsed;
     try {
-        parsed = JSON.parse(rawText);
+        parsed = JSON.parse(raw);
     }
     catch {
-        // 裸值：c_telemetry / c_attribute / c_command 就是这么存的。
-        return rawText;
+        parsed = raw;
     }
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return String(parsed);
+    const obj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed
+        : null;
+    if (normaliseActionKind(action.action_param_type) === 'command') {
+        const params = obj?.params;
+        return typeof params === 'string' ? params : JSON.stringify(params ?? {});
     }
-    const obj = parsed;
-    const kind = normaliseActionKind(action.action_param_type);
-    if (kind === 'command') {
-        const params = obj.params;
-        if (typeof params === 'string')
-            return params;
-        if (params === undefined)
-            return '';
-        return JSON.stringify(params);
-    }
-    const identifier = text(action.action_param);
-    if (identifier && Object.prototype.hasOwnProperty.call(obj, identifier)) {
-        return String(obj[identifier]);
-    }
-    if (Object.prototype.hasOwnProperty.call(obj, 'value')) {
-        return String(obj.value);
-    }
-    // 只有一层键、且键名与标识符对不上：旧数据里出现过这种，取唯一的值。
-    const keys = Object.keys(obj);
-    if (keys.length === 1)
-        return String(obj[keys[0]]);
-    return rawText;
+    const identifier = action.action_param ?? '';
+    if (obj && Object.prototype.hasOwnProperty.call(obj, identifier))
+        return JSON.stringify(obj);
+    return JSON.stringify({ [identifier]: parsed });
 }
-/**
- * `legacyActionValue` 的逆过程：把标识符和值重新编码成旧结构的样子。
- *
- * 回显时必须和页面里 `dataEcho` / `echoActionData` 的解析方式对上，否则打开
- * 一条老规则会看到空值。
- */
-export function encodeLegacyActionValue(action, value) {
-    const kind = normaliseActionKind(action.action_param_type);
+function deviceActionForm(definition, step) {
+    const kind = step.action ?? 'telemetry';
+    const identifier = step.identifier ?? '';
+    let type = kind === 'attribute' ? 'attributes' : kind;
+    const raw = step.value ?? '';
+    let payload;
     if (kind === 'command') {
-        return JSON.stringify({ method: text(action.action_param), params: value });
+        payload = JSON.stringify({ method: identifier, params: raw });
     }
-    const identifier = text(action.action_param);
-    return JSON.stringify({ [identifier || 'value']: value });
+    else {
+        let parsed;
+        try {
+            parsed = JSON.parse(raw);
+        }
+        catch {
+            parsed = raw;
+        }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const keys = Object.keys(parsed);
+            if (keys.length !== 1 || keys[0] !== identifier)
+                type = `c_${kind}`;
+            payload = raw;
+        }
+        else {
+            // Earlier editor versions stored the field value on its own.
+            payload = JSON.stringify({ [identifier]: parsed });
+        }
+    }
+    return {
+        ...formActionTarget(definition, step),
+        action_param_type: type,
+        action_param: type.startsWith('c_') ? null : identifier,
+        action_value: payload,
+        ...(step.continue_on_failure ? { continue_on_failure: true } : {})
+    };
 }
-// ---------------------------------------------------------------------------
-// 场景：只有动作，没有触发条件
-// ---------------------------------------------------------------------------
 /** 场景动作里代表「这一整类设备」的写法：新引擎用目标集展开，不写死 id。 */
 const CONFIG_FANOUT_REF = 'target';
+/** Restore the right editor after loading the selected device's model. */
+export function restoreDeviceActionInput(action, groups) {
+    const kind = normaliseActionKind(action.action_param_type);
+    if (!kind || !action.action_param || !action.action_value || action.action_param_type?.startsWith('c_'))
+        return {};
+    const model = groups.find(group => group.data_source_type === action.action_param_type);
+    const field = model?.options.find(option => option.key === action.action_param);
+    const current = action.actionValue;
+    if (field) {
+        switch (field.data_type?.toLowerCase()) {
+            case 'boolean':
+                if (current === 'true' || current === 'false')
+                    return { actionValue: current === 'true' };
+                break;
+            case 'number':
+                if (typeof current === 'string' && current.trim() && Number.isFinite(Number(current))) {
+                    return { actionValue: Number(current) };
+                }
+        }
+        return {};
+    }
+    const customType = `c_${kind}`;
+    if (!groups.some(group => group.data_source_type === customType))
+        return {};
+    let payload = action.action_value;
+    if (kind === 'command') {
+        if (typeof current !== 'string')
+            return {};
+        try {
+            payload = JSON.stringify({ method: action.action_param, params: JSON.parse(current) });
+        }
+        catch {
+            return {};
+        }
+    }
+    return { action_param_type: customType, action_param: null, actionValue: payload };
+}
+function deviceActionStep(action, index, field, issues) {
+    const label = `第 ${index + 1} 个动作`;
+    const fail = (code, message) => {
+        issues.push(issue(field, code, label + message));
+        return undefined;
+    };
+    const target = text(action.action_target);
+    if (!target)
+        return fail('action_target_missing', '没有选择设备');
+    const kind = normaliseActionKind(action.action_param_type);
+    if (!kind)
+        return fail('action_param_type_unknown', '请选择要下发的属性、遥测或命令');
+    let identifier = text(action.action_param);
+    let value;
+    if (action.action_param_type?.startsWith('c_')) {
+        let payload;
+        try {
+            payload = JSON.parse(action.action_value ?? '');
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload))
+                throw new Error();
+        }
+        catch {
+            return fail('custom_action_json', '的值需要填写 JSON 对象');
+        }
+        if (kind === 'command') {
+            identifier = typeof payload.method === 'string' ? payload.method : '';
+            if (!identifier.trim())
+                return fail('command_method_missing', '的自定义命令缺少 method，请填写设备支持的命令名称');
+            if (Object.keys(payload).some(key => key !== 'method' && key !== 'params')) {
+                return fail('command_fields', '请把自定义命令的参数放在 params 中');
+            }
+            value = JSON.stringify(payload.params ?? {});
+        }
+        else {
+            const keys = Object.keys(payload);
+            if (!keys.length || keys.some(key => !key.trim()))
+                return fail('custom_action_key', '请至少填写一个有效字段');
+            identifier = '';
+            value = JSON.stringify(payload);
+        }
+    }
+    else {
+        if (!identifier)
+            return fail('action_param_missing', '没有选择要下发的数据或命令');
+        value = legacyActionValue(action);
+    }
+    return {
+        kind: 'action',
+        device_ref: text(action.action_type) === LegacyActionType.deviceConfig ? CONFIG_FANOUT_REF : target,
+        action: kind,
+        ...(identifier ? { identifier } : {}),
+        value,
+        ...(action.continue_on_failure ? { continue_on_failure: true } : {})
+    };
+}
 /**
  * 场景表单 → 规则定义。
  *
@@ -157,36 +244,14 @@ export function sceneFormToDefinition(form) {
         switch (text(action.action_type)) {
             case LegacyActionType.singleDevice:
             case LegacyActionType.deviceConfig: {
-                const kind = normaliseActionKind(action.action_param_type);
-                if (!target) {
-                    issues.push(issue(field, 'action_target_missing', `第 ${index + 1} 个动作没有选择设备`));
+                const step = deviceActionStep(action, index, field, issues);
+                if (!step)
                     return;
-                }
-                if (!text(action.action_param)) {
-                    issues.push(issue(field, 'action_param_missing', `第 ${index + 1} 个动作没有选择要下发的数据/命令`));
-                    return;
-                }
-                if (!kind) {
-                    issues.push(issue(field, 'action_param_type_unknown', `第 ${index + 1} 个动作的类型无法识别，请重新选择`));
-                    return;
-                }
-                const isConfig = text(action.action_type) === LegacyActionType.deviceConfig;
-                if (isConfig) {
+                if (text(action.action_type) === LegacyActionType.deviceConfig)
                     configIDs.push(target);
-                }
-                else {
+                else
                     deviceIDs.push(target);
-                }
-                steps.push({
-                    kind: 'action',
-                    // 单台设备写死自己的 id：一个场景里「A 开阀、B 启泵」是常态，
-                    // 不写死就会把两条命令发给两台设备。
-                    device_ref: isConfig ? CONFIG_FANOUT_REF : target,
-                    action: kind,
-                    identifier: text(action.action_param),
-                    value: legacyActionValue(action),
-                    ...(action.continue_on_failure ? { continue_on_failure: true } : {})
-                });
+                steps.push(step);
                 return;
             }
             case LegacyActionType.activateScene: {
@@ -229,10 +294,10 @@ export function sceneFormToDefinition(form) {
     }
     const uniqueDevices = uniqueSorted(deviceIDs);
     const uniqueConfigs = uniqueSorted(configIDs);
-    if (steps.length === 0) {
+    if (form.actions.length === 0) {
         issues.push(issue('actions', 'empty_steps', '场景至少要有一个动作'));
     }
-    if (uniqueDevices.length === 0 && uniqueConfigs.length === 0) {
+    if ((steps.length || !form.actions.length) && uniqueDevices.length === 0 && uniqueConfigs.length === 0) {
         issues.push(issue('actions', 'no_targets', '场景里没有任何动作指向设备'));
     }
     // 「整类设备」在新模型里就是整条规则的目标集，所以它不能和单台设备混在一起：
@@ -282,16 +347,7 @@ export function definitionToSceneForm(definition, name, id = '') {
     const actions = [];
     (definition.steps ?? []).forEach(step => {
         if (step.kind === 'action') {
-            const action = {
-                ...formActionTarget(definition, step),
-                action_param_type: step.action ?? 'telemetry',
-                action_param: step.identifier ?? '',
-                action_value: ''
-            };
-            action.action_value = encodeLegacyActionValue(action, step.value ?? '');
-            if (step.continue_on_failure)
-                action.continue_on_failure = true;
-            actions.push(action);
+            actions.push(deviceActionForm(definition, step));
             return;
         }
         if (step.kind === 'notify') {
@@ -510,24 +566,14 @@ function buildSteps(actions, fieldPrefix) {
         switch (text(action.action_type)) {
             case LegacyActionType.singleDevice:
             case LegacyActionType.deviceConfig: {
-                const kind = normaliseActionKind(action.action_param_type);
-                if (!target || !text(action.action_param) || !kind) {
-                    issues.push(issue(field, 'action_incomplete', `第 ${index + 1} 个动作填写不完整`));
+                const step = deviceActionStep(action, index, field, issues);
+                if (!step)
                     return;
-                }
-                const isConfig = text(action.action_type) === LegacyActionType.deviceConfig;
-                if (isConfig)
+                if (text(action.action_type) === LegacyActionType.deviceConfig)
                     configIDs.push(target);
                 else
                     deviceIDs.push(target);
-                steps.push({
-                    kind: 'action',
-                    device_ref: isConfig ? CONFIG_FANOUT_REF : target,
-                    action: kind,
-                    identifier: text(action.action_param),
-                    value: legacyActionValue(action),
-                    ...(action.continue_on_failure ? { continue_on_failure: true } : {})
-                });
+                steps.push(step);
                 return;
             }
             case LegacyActionType.activateScene:
@@ -618,7 +664,7 @@ export function linkageFormToDefinition(form) {
     }
     const actionPart = buildSteps(form.actions, 'actions');
     issues.push(...actionPart.issues);
-    if (actionPart.steps.length === 0) {
+    if (form.actions.length === 0) {
         issues.push(issue('actions', 'empty_steps', '联动至少要有一个动作'));
     }
     const uniqueCondDevices = uniqueSorted(conditionDevices);
@@ -723,16 +769,7 @@ export function definitionToLinkageForm(definition, name, enabled, id = '') {
         .concat((group.time_windows ?? []).map(windowCondition)));
     const actions = (definition.steps ?? []).flatMap(step => {
         if (step.kind === 'action') {
-            const action = {
-                ...formActionTarget(definition, step),
-                action_param_type: step.action ?? 'telemetry',
-                action_param: step.identifier ?? '',
-                action_value: ''
-            };
-            action.action_value = encodeLegacyActionValue(action, step.value ?? '');
-            if (step.continue_on_failure)
-                action.continue_on_failure = true;
-            return [action];
+            return [deviceActionForm(definition, step)];
         }
         if (step.kind === 'notify')
             return [notificationAction(step)];
