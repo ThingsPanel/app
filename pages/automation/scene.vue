@@ -38,7 +38,8 @@
           <view class="section-header">
             <text class="section-title">{{ $t('pages.sceneEditor.actions') }}</text>
           </view>
-          <action-editor
+          <text v-if="formData.info.advanced">{{ $t('pages.sceneEditor.advancedRule') }}</text>
+          <action-editor v-else ref="actions"
             v-model:actions="formData.actions"
             :isInSceneEdit="true"
           ></action-editor>
@@ -229,6 +230,12 @@ export default {
           icon: 'none',
           duration: 2000
         });
+        return;
+      }
+
+      if (configFormData.advanced) {
+        this.submitData = { ...configFormData, metadata_only: true };
+        this.visible = true;
         return;
       }
 

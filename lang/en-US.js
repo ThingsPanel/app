@@ -637,6 +637,7 @@ export default {
       addSceneLinkage: 'Add Scene Linkage',
     },
     sceneEditor: {
+      advancedRule: 'You can rename this rule here. Use the web editor to change its advanced conditions or actions.',
       editScene: 'Edit Scene',
       newScene: 'New Scene',
       sceneTitle: 'Scene Title',

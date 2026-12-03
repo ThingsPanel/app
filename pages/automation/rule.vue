@@ -25,6 +25,8 @@
         </view>
       </view>
 
+      <text v-if="formData.advanced">{{ $t('pages.sceneEditor.advancedRule') }}</text>
+      <template v-else>
       <!-- Section: If -->
       <view class="section-header">
         <text class="section-title">{{ $t('pages.sceneAutomationEditor.ifText') }}</text>
@@ -46,6 +48,7 @@
       <view class="section-content">
         <action-editor v-if="formData.actions" ref="actions" v-model:actions="formData.actions"></action-editor>
       </view>
+      </template>
 
     </view>
 
@@ -386,9 +389,15 @@ export default {
       } else {
         submitData.tenant_id = this.formData.tenant_id
         submitData.id = this.formData.id
+        if (this.formData.version !== undefined) submitData.version = this.formData.version
         submitData.name = this.formData.name
         submitData.description = this.formData.description
         submitData.enabled = this.formData.enabled
+      }
+      if (this.formData.advanced) {
+        this.submitData = { ...submitData, metadata_only: true };
+        this.visible = true;
+        return;
       }
       const conditionValidation = this.$refs.conditions?.validateConditions?.();
       if (conditionValidation !== true) {

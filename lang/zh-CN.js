@@ -638,6 +638,7 @@ export default {
       addSceneLinkage: '新增场景联动',
     },
     sceneEditor: {
+      advancedRule: '可以在这里修改名称和说明。高级条件或动作请在网页上编辑。',
       editScene: '编辑场景',
       newScene: '新增场景',
       sceneTitle: '场景标题',
